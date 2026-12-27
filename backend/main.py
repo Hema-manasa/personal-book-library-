@@ -1,5 +1,6 @@
 """Backend for My Book Library: FastAPI with a SQLite database."""
 
+import os
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -56,10 +57,14 @@ with database() as db:
 
 app = FastAPI(title="My Book Library")
 
-# Lets the front end, which runs on port 3000, call this server.
+# Lets the front end call this server. FRONTEND_URL is set on Render.
+allowed_origins = ["http://localhost:3000", "http://127.0.0.1:3000"]
+if os.getenv("FRONTEND_URL"):
+    allowed_origins.append(os.environ["FRONTEND_URL"].strip().rstrip("/"))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=allowed_origins,
     allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["Content-Type"],
 )

@@ -3,7 +3,8 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 
 // The FastAPI server in the backend folder.
-const API_URL = "http://127.0.0.1:8000";
+// NEXT_PUBLIC_API_URL is set on Vercel; on your computer the local address is used.
+const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 
 // Where books were kept before there was a backend.
 const STORAGE_KEY = "my-book-library";
