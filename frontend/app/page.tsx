@@ -1,7 +1,11 @@
 "use client";
 
-import { FormEvent, useRef, useState, useSyncExternalStore } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 
+// The FastAPI server in the backend folder.
+const API_URL = "http://127.0.0.1:8000";
+
+// Where books were kept before there was a backend.
 const STORAGE_KEY = "my-book-library";
 
 const SHELVES = {
@@ -32,42 +36,50 @@ const COVERS = [
 
 const CONFETTI = ["🎉", "⭐", "📚", "✨", "🎊"];
 
-// Books are saved in this browser, so they stay after a page refresh.
-const listeners = new Set<() => void>();
-const NO_BOOKS: Book[] = [];
-let cachedText: string | null = null;
-let cachedBooks: Book[] = NO_BOOKS;
+async function request<T>(path: string, method = "GET", body?: object): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_URL}${path}`, {
+      method,
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new Error("Cannot reach the backend. Is it running?");
+  }
+  if (!response.ok) {
+    const problem = await response.json().catch(() => null);
+    throw new Error(
+      typeof problem?.detail === "string" ? problem.detail : "Something went wrong.",
+    );
+  }
+  return (response.status === 204 ? undefined : await response.json()) as T;
+}
 
-function readBooks() {
-  const text = localStorage.getItem(STORAGE_KEY);
-  if (text !== cachedText) {
-    cachedText = text;
+// Copies books saved in the browser into the database, one time only.
+async function importBrowserBooks() {
+  let saved: Book[] = [];
+  try {
+    saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]");
+  } catch {
+    return;
+  }
+  if (!Array.isArray(saved) || saved.length === 0) return;
+
+  for (const { title, author, status } of saved) {
     try {
-      const saved = JSON.parse(text ?? "[]");
-      cachedBooks = Array.isArray(saved) ? saved : NO_BOOKS;
-    } catch {
-      cachedBooks = NO_BOOKS;
+      await request("/books", "POST", { title, author, status });
+    } catch (problem) {
+      // A book that is already in the database is fine to skip.
+      if (!(problem as Error).message.includes("already in your library")) throw problem;
     }
   }
-  return cachedBooks;
+  localStorage.removeItem(STORAGE_KEY);
 }
 
-function saveBooks(books: Book[]) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(books));
-  listeners.forEach((listener) => listener());
-}
-
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  window.addEventListener("storage", listener);
-  return () => {
-    listeners.delete(listener);
-    window.removeEventListener("storage", listener);
-  };
-}
-
-function createBook(title: string, author: string, status: Shelf): Book {
-  return { id: Date.now(), title, author, status };
+async function loadBooks() {
+  await importBrowserBooks();
+  return request<Book[]>("/books");
 }
 
 // Opens a pop-up as soon as it appears on the page.
@@ -104,8 +116,10 @@ const ANIMATIONS = `
 `;
 
 export default function Home() {
-  // The server has no saved books, so it renders an empty library first.
-  const books = useSyncExternalStore(subscribe, readBooks, () => NO_BOOKS);
+  const [books, setBooks] = useState<Book[]>([]);
+  const [isLoaded, setIsLoaded] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [isSaving, setIsSaving] = useState(false);
   const [isAdding, setIsAdding] = useState(false);
   const [title, setTitle] = useState("");
   const [author, setAuthor] = useState("");
@@ -124,6 +138,15 @@ export default function Home() {
     toastTimer.current = window.setTimeout(() => setToast(""), 3000);
   }
 
+  useEffect(() => {
+    loadBooks()
+      .then((saved) => {
+        setBooks(saved);
+        setIsLoaded(true);
+      })
+      .catch((problem: Error) => setLoadError(problem.message));
+  }, []);
+
   function openAddBook(shelf: Shelf) {
     setTitle("");
     setAuthor("");
@@ -132,43 +155,48 @@ export default function Home() {
     setIsAdding(true);
   }
 
-  function addBook(event: FormEvent<HTMLFormElement>) {
+  async function addBook(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const newTitle = title.trim();
-    const newAuthor = author.trim();
+    const form = event.currentTarget;
 
-    if (!newTitle) {
+    if (!title.trim()) {
       setError("Please enter a book name.");
       return;
     }
-    const duplicate = books.some(
-      (book) =>
-        book.title.toLowerCase() === newTitle.toLowerCase() &&
-        book.author.toLowerCase() === newAuthor.toLowerCase(),
-    );
-    if (duplicate) {
-      setError(`"${newTitle}" is already in your library.`);
-      return;
+
+    setIsSaving(true);
+    try {
+      const book = await request<Book>("/books", "POST", { title, author, status });
+      setBooks((current) => [...current, book]);
+      closeDialog(form);
+      showToast(`${SHELVES[book.status].icon} "${book.title}" added to ${SHELVES[book.status].label}`);
+      if (book.status === "completed") setFinishedBook(book);
+    } catch (problem) {
+      setError((problem as Error).message);
+    } finally {
+      setIsSaving(false);
     }
-
-    const book = createBook(newTitle, newAuthor, status);
-    saveBooks([...books, book]);
-    closeDialog(event.currentTarget);
-    showToast(`${SHELVES[status].icon} "${newTitle}" added to ${SHELVES[status].label}`);
-    if (status === "completed") setFinishedBook(book);
   }
 
-  function moveBook(book: Book, shelf: Shelf) {
-    saveBooks(
-      books.map((other) => (other.id === book.id ? { ...other, status: shelf } : other)),
-    );
-    if (shelf === "completed") setFinishedBook(book);
-    else showToast(`${SHELVES[shelf].icon} "${book.title}" moved to ${SHELVES[shelf].label}`);
+  async function moveBook(book: Book, shelf: Shelf) {
+    try {
+      const moved = await request<Book>(`/books/${book.id}`, "PATCH", { status: shelf });
+      setBooks((current) => current.map((other) => (other.id === moved.id ? moved : other)));
+      if (shelf === "completed") setFinishedBook(moved);
+      else showToast(`${SHELVES[shelf].icon} "${moved.title}" moved to ${SHELVES[shelf].label}`);
+    } catch (problem) {
+      showToast(`⚠️ ${(problem as Error).message}`);
+    }
   }
 
-  function removeBook(book: Book) {
-    saveBooks(books.filter((other) => other.id !== book.id));
-    showToast(`🗑️ "${book.title}" removed`);
+  async function removeBook(book: Book) {
+    try {
+      await request(`/books/${book.id}`, "DELETE");
+      setBooks((current) => current.filter((other) => other.id !== book.id));
+      showToast(`🗑️ "${book.title}" removed`);
+    } catch (problem) {
+      showToast(`⚠️ ${(problem as Error).message}`);
+    }
   }
 
   const countOn = (shelf: Shelf) => books.filter((book) => book.status === shelf).length;
@@ -193,7 +221,7 @@ export default function Home() {
         <p className="mt-2 text-rose-100">
           Keep track of what you have read, what you are reading, and what comes next.
         </p>
-        <button type="button" onClick={() => openAddBook("reading")} className={`${primaryButton} mt-6`}>
+        <button type="button" onClick={() => openAddBook("reading")} disabled={!isLoaded} className={`${primaryButton} mt-6`}>
           ＋ Add a book
         </button>
       </header>
@@ -250,7 +278,13 @@ export default function Home() {
           placeholder="🔍 Search by book name or author"
         />
 
-        {visibleShelves.map((shelf) => {
+        {!isLoaded && (
+          <p role="status" className="rounded-2xl bg-white p-5 text-center shadow-sm">
+            {loadError ? `⚠️ ${loadError} Start it, then refresh this page.` : "Loading your books…"}
+          </p>
+        )}
+
+        {isLoaded && visibleShelves.map((shelf) => {
           const matches = books.filter(
             (book) =>
               book.status === shelf &&
@@ -374,7 +408,7 @@ export default function Home() {
               <button type="button" onClick={(event) => closeDialog(event.currentTarget)} className={plainButton}>
                 Cancel
               </button>
-              <button type="submit" className={primaryButton}>
+              <button type="submit" disabled={isSaving} className={primaryButton}>
                 Add book
               </button>
             </div>
